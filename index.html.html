@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <title>皮帶交出來 - 網頁版 MVP</title>
+  <style>
+    body { margin:0; background:#14161a; color:#eee; font-family:system-ui,sans-serif; display:flex; gap:12px; padding:12px; }
+    canvas { background:#23272e; border:2px solid #444; border-radius:6px; }
+    .panel { width:320px; display:flex; flex-direction:column; gap:10px; }
+    .card { background:#1d2128; border:1px solid #333; border-radius:6px; padding:10px; font-size:13px; }
+    button { padding:6px 10px; margin:2px 2px 2px 0; cursor:pointer; background:#2e3540; color:#fff; border:1px solid #556; border-radius:4px; }
+    button:disabled { opacity:.4; cursor:not-allowed; }
+    .log { height:120px; overflow:auto; background:#111317; padding:6px; font-size:12px; border-radius:4px; }
+  </style>
+</head>
+<body>
+  <canvas id="game" width="760" height="540"></canvas>
+  <div class="panel">
+    <div class="card">
+      <div><b>《皮帶交出來》</b>（1條命 / 每殺×1.1 / 掉率10×）</div>
+      <div style="margin-top:6px">
+        <input id="pname" value="騎士" style="width:120px;padding:4px" />
+        <button id="btnStart">開新局</button>
+      </div>
+      <div id="hud" style="margin-top:8px;line-height:1.5"></div>
+      <div style="margin-top:6px;font-size:12px;color:#aaa">
+        WASD移動 | J揮劍 | K舉盾 | Space翻滾 | 1橙水 | 2祝瞬
+      </div>
+    </div>
+
+    <div class="card" id="shopCard">
+      <b>雜貨舖 & 衝裝（商店暫停計時）</b><br/>
+      <button id="btnBuyPot">買橙水 (90)</button>
+      <button id="btnBuyScr">買武卷 (600)</button>
+      <button id="btnSellShard">賣血石 (+180)</button>
+      <button id="btnEnchant">衝武器 (+OE)</button>
+      <button id="btnNext">下一場歐吉</button>
+    </div>
+
+    <div class="card">
+      <b>戰鬥紀錄</b>
+      <div class="log" id="log"></div>
+    </div>
+
+    <div class="card" id="boards"></div>
+  </div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const logEl = document.getElementById('log');
+const hudEl = document.getElementById('hud');
+const boardsEl = document.getElementById('boards');
+
+const STORAGE_KEY = 'belt_web_boards_v1';
+const DROP_TABLE = [
+  { id:'ogre_belt', name:'歐吉皮帶', chance:0.08, win:true },
+  { id:'str_neck', name:'力量項鍊', chance:0.10 },
+  { id:'w_scroll', name:'武卷', chance:0.20 },
+  { id:'shard', name:'歐吉血石', chance:0.80, min:1, max:2 },
+  { id:'orange_pot', name:'橙水', chance:0.50, min:1, max:2 },
+  { id:'tp_scroll', name:'祝瞬', chance:0.15 }
+];
+
+let state = null;
+let phase = 'TITLE'; // TITLE, COMBAT, SHOP, OVER
+let keys = {};
+let lastTime = performance.now();
+
+function log(msg) {
+  logEl.innerHTML = `<div>${msg}</div>` + logEl.innerHTML;
+}
+
+function loadBoards() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY)) || { fastest:[], kills:[] }; }
+  catch { return { fastest:[], kills:[] }; }
+}
+function saveBoards(b) { localStorage.setItem(STORAGE_KEY, JSON.stringify(b)); }
+
+function recordRun(gotBelt) {
+  const name = (document.getElementById('pname').value || '騎士').trim();
+  const b = loadBoards();
+  const entry = { name, kills: state.kills, time: +state.combatTime.toFixed(1), gotBelt };
+  b.kills.push(entry);
+  b.kills.sort((a,c) => c.kills - a.kills || c.time - a.time);
+  b.kills = b.kills.slice(0, 5);
+  if (gotBelt) {
+    b.fastest.push(entry);
+    b.fastest.sort((a,c) => a.time - c.time || a.kills - c.kills);
+    b.fastest = b.fastest.slice(0, 5);
+  }
+  saveBoards(b);
+  renderBoards();
+}
+
+function renderBoards() {
+  const b = loadBoards();
+  const f = b.fastest.map((e,i)=>`${i+1}. ${e.name} ${e.time}s (${e.kills}隻)`).join('<br>') || '尚無紀錄';
+  const k = b.kills.map((e,i)=>`${i+1}. ${e.name} ${e.kills}隻 (${e.time}s)${e.gotBelt?'★':''}`).join('<br>') || '尚無紀錄';
+  boardsEl.innerHTML = `<b>最快皮帶榜</b><br>${f}<br><br><b>最多擊殺榜</b><br>${k}`;
+}
+
+function makeOgre(kills) {
+  const mult = Math.pow(1.1, kills);
+  const maxHp = Math.round(400 * mult);
+  return {
+    x: 560, y: 270, r: 34,
+    hp: maxHp, maxHp,
+    atk: Math.round(28 * mult),
+    startupScale: Math.max(0.75, 1 - Math.floor(kills/5)*0.05),
+    windup: 0, attackCd: 0.8, hitDone: false, mode: 'IDLE'
+  };
+}
+
+function startRun() {
+  state = {
+    gold: 200, kills: 0, pityMiss: 0, combatTime: 0,
+    weaponOE: 0, weaponBroken: false, hasBelt: false,
+    inv: { orange_pot: 2, tp_scroll: 1, w_scroll: 0, shard: 0, str_neck: 0 },
+    p: { x: 200, y: 270, r: 16, hp: 220, maxHp: 220, atkCd: 0, rollT: 0, iFrame: 0, guard: false, facing: 1 },
+    ogre: makeOgre(0)
+  };
+  phase = 'COMBAT';
+  log('開局！歐吉：把皮帶交出來！');
+  updateButtons();
+}
+
+function rollDrops() {
+  state.kills++;
+  const goldGain = Math.round((120 + Math.random()*120) * Math.pow(1.1, state.kills-1));
+  state.gold += goldGain;
+  let gotBelt = false;
+  let gotNames = [`金幣+${goldGain}`];
+
+  for (const d of DROP_TABLE) {
+    let chance = d.chance;
+    if (d.win && state.pityMiss >= 8) {
+      chance = Math.min(0.35, chance + (state.pityMiss - 7) * 0.03);
+    }
+    if (Math.random() <= chance) {
+      const qty = d.min ? (d.min + Math.floor(Math.random()*(d.max-d.min+1))) : 1;
+      if (d.win) {
+        gotBelt = true; state.hasBelt = true;
+        gotNames.push('<b>歐吉皮帶!</b>');
+      } else {
+        state.inv[d.id] = (state.inv[d.id] || 0) + qty;
+        gotNames.push(`${d.name}x${qty}`);
+      }
+    }
+  }
+  state.pityMiss = gotBelt ? 0 : state.pityMiss + 1;
+  log(`擊殺第 ${state.kills} 隻歐吉！掉落：${gotNames.join('、')}`);
+
+  if (gotBelt) {
+    phase = 'OVER';
+    recordRun(true);
+    alert(`通關！耗時 ${state.combatTime.toFixed(1)}s，共殺 ${state.kills} 隻歐吉！`);
+  } else {
+    phase = 'SHOP';
+  }
+  updateButtons();
+}
+
+function updateButtons() {
+  const inShop = phase === 'SHOP';
+  btnBuyPot.disabled = !inShop;
+  btnBuyScr.disabled = !inShop;
+  btnSellShard.disabled = !inShop;
+  btnEnchant.disabled = !inShop;
+  btnNext.disabled = !inShop;
+}
+
+btnStart.onclick = startRun;
+btnBuyPot.onclick = () => { if (state.gold>=90){ state.gold-=90; state.inv.orange_pot++; log('買了 1 橙水'); } };
+btnBuyScr.onclick = () => { if (state.gold>=600){ state.gold-=600; state.inv.w_scroll++; log('買了 1 武卷'); } };
+btnSellShard.onclick = () => { if (state.inv.shard>0){ state.inv.shard--; state.gold+=180; log('賣出 1 血石 +180G'); } };
+btnEnchant.onclick = () => {
+  if (state.weaponBroken || state.inv.w_scroll<=0) return;
+  state.inv.w_scroll--;
+  if (state.weaponOE < 6 || Math.random() < Math.max(0.15, 0.65 - (state.weaponOE-5)*0.15)) {
+    state.weaponOE++; log(`衝裝成功！武器 +${state.weaponOE}`);
+  } else {
+    state.weaponBroken = true; state.inv.shard++; log('衝裝失敗！武器碎裂，回收 1 血石');
+  }
+};
+btnNext.onclick = () => {
+  state.ogre = makeOgre(state.kills);
+  phase = 'COMBAT';
+  log(`第 ${state.kills+1} 場歐吉登場（HP ${state.ogre.maxHp} / ATK ${state.ogre.atk}）`);
+  updateButtons();
+};
+
+window.addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (phase !== 'COMBAT' || !state) return;
+  const p = state.p;
+  if (e.key === ' ' && p.rollT <= 0) { p.rollT = 0.35; p.iFrame = 0.25; }
+  if (e.key.toLowerCase() === 'j' && p.atkCd <= 0) {
+    p.atkCd = 0.38;
+    const dmg = (state.weaponBroken ? 8 : 16 + state.weaponOE * 4);
+    if (Math.hypot(state.ogre.x - p.x, state.ogre.y - p.y) < 95) {
+      state.ogre.hp -= dmg;
+      if (state.ogre.hp <= 0) rollDrops();
+    }
+  }
+  if (e.key === '1' && state.inv.orange_pot > 0 && p.hp < p.maxHp) {
+    state.inv.orange_pot--; p.hp = Math.min(p.maxHp, p.hp + 100); log('喝橙水 +100 HP');
+  }
+  if (e.key === '2' && state.inv.tp_scroll > 0) {
+    state.inv.tp_scroll--; p.x = 120 + Math.random()*520; p.y = 100 + Math.random()*340; p.iFrame = 0.3;
+    log('使用祝瞬！');
+  }
+});
+window.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+
+function loop(now) {
+  const dt = Math.min(0.05, (now - lastTime)/1000);
+  lastTime = now;
+
+  if (phase === 'COMBAT' && state) {
+    state.combatTime += dt;
+    const p = state.p, o = state.ogre;
+    p.guard = !!keys['k'];
+    p.atkCd = Math.max(0, p.atkCd - dt);
+    p.rollT = Math.max(0, p.rollT - dt);
+    p.iFrame = Math.max(0, p.iFrame - dt);
+
+    let dx = (keys['d']||keys['arrowright']?1:0) - (keys['a']||keys['arrowleft']?1:0);
+    let dy = (keys['s']||keys['arrowdown']?1:0) - (keys['w']||keys['arrowup']?1:0);
+    if (dx||dy) { const l = Math.hypot(dx,dy); dx/=l; dy/=l; p.facing = dx>=0?1:-1; }
+    const speed = p.rollT > 0 ? 360 : (p.guard ? 90 : 210);
+    p.x = Math.max(30, Math.min(canvas.width-30, p.x + dx*speed*dt));
+    p.y = Math.max(30, Math.min(canvas.height-30, p.y + dy*speed*dt));
+
+    // 歐吉 AI
+    const dist = Math.hypot(p.x - o.x, p.y - o.y);
+    if (o.mode === 'IDLE') {
+      o.attackCd -= dt;
+      if (dist > 70) {
+        o.x += ((p.x - o.x)/dist) * 95 * dt;
+        o.y += ((p.y - o.y)/dist) * 95 * dt;
+      } else if (o.attackCd <= 0) {
+        o.mode = 'WINDUP';
+        o.windup = 0.75 * o.startupScale;
+        o.hitDone = false;
+      }
+    } else if (o.mode === 'WINDUP') {
+      o.windup -= dt;
+      if (o.windup <= 0) {
+        if (!o.hitDone && dist < 120 && p.iFrame <= 0) {
+          const dmg = p.guard ? Math.max(3, Math.round(o.atk * 0.35)) : o.atk;
+          p.hp -= dmg;
+          log(`歐吉重砸！受到 ${dmg} 傷害${p.guard?' (舉盾減傷)':''}`);
+          if (p.hp <= 0) {
+            phase = 'OVER';
+            recordRun(false);
+            log(`騎士陣亡（1條命結束），共殺 ${state.kills} 隻。`);
+            updateButtons();
+          }
+        }
+        o.hitDone = true;
+        o.mode = 'IDLE';
+        o.attackCd = 1.1;
+      }
+    }
+  }
+
+  // 繪製
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.strokeStyle = '#4a5568'; ctx.lineWidth = 4;
+  ctx.strokeRect(20,20,canvas.width-40,canvas.height-40);
+
+  if (state) {
+    const p = state.p, o = state.ogre;
+    // 歐吉前搖圈
+    if (o.mode === 'WINDUP') {
+      ctx.fillStyle = 'rgba(239,68,68,0.28)';
+      ctx.beginPath(); ctx.arc(o.x, o.y, 120, 0, Math.PI*2); ctx.fill();
+    }
+    // 歐吉
+    ctx.fillStyle = '#c2410c';
+    ctx.beginPath(); ctx.arc(o.x, o.y, o.r, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.fillText(`歐吉 ${Math.max(0,Math.ceil(o.hp))}/${o.maxHp}`, o.x-42, o.y-o.r-8);
+
+    // 騎士
+    ctx.fillStyle = p.iFrame > 0 ? '#60a5fa' : '#38bdf8';
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2); ctx.fill();
+    if (p.guard) { ctx.strokeStyle='#facc15'; ctx.lineWidth=3; ctx.beginPath(); ctx.arc(p.x,p.y,p.r+6,0,Math.PI*2); ctx.stroke(); }
+    ctx.fillStyle = '#fff'; ctx.fillText(`騎士 ${Math.max(0,Math.ceil(p.hp))}/${p.maxHp}`, p.x-36, p.y-p.r-8);
+
+    hudEl.innerHTML =
+      `階段：<b>${phase}</b> | 計時：<b>${state.combatTime.toFixed(1)}s</b><br>` +
+      `擊殺：<b>${state.kills}</b> | 保底未掉：${state.pityMiss} | 金幣：<b>${state.gold}</b><br>` +
+      `武器：+${state.weaponOE}${state.weaponBroken?' (碎裂)':''} | 橙水:${state.inv.orange_pot} 武卷:${state.inv.w_scroll} 血石:${state.inv.shard} 祝瞬:${state.inv.tp_scroll}`;
+  }
+
+  requestAnimationFrame(loop);
+}
+renderBoards();
+updateButtons();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
